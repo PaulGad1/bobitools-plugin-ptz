@@ -47,6 +47,7 @@ from .base import (
     DriverError, PtzDriver, Unsupported, param, register,
 )
 from .panasonic_outputs import CTX_FPS, CTX_UHD_CROP, OUT_FORMATS, SYS_FORMATS
+from .panasonic_ue_spec import SPEC_BY_KEY, UE_SPEC, decode as spec_decode, encode as spec_encode, lookup as spec_lookup, parse_camdata
 
 # Familles de modèles. Le protocole de base est commun ; seuls les paramètres « caméra »
 # et les formats vidéo disponibles diffèrent.
@@ -573,58 +574,83 @@ class PanasonicAW(PtzDriver):
         return self._cam("OSA:24:%02X" % max(0, min(0xFF, v)))
 
     # -- painting (UE160) : ÉDITABLE, DÉPENDANT DU MODE, VÉRIFIÉ PAR RELECTURE ---
-    # Encodages vérifiés en direct sur AW-UE160 (10.10.11.6) :
-    #   température   : 5 hexa de tête, en Kelvin ;
-    #   gains R/B     : centrés sur 0x800 (3 hexa) ;
-    #   gamma noir    : centré sur 0x80 (2 hexa) ;
-    #   niveau détail : centré sur 0x80 (2 hexa) ;
-    #   chroma        : octet brut (2 hexa).
-    #
-    # Certaines commandes DÉPENDENT DU MODE de balance des blancs (QAW / OAW) :
-    #   0=ATW, 2=AWC A, 3=AWC B, 4=3200K, 5=5600K, 9=VAR.
-    #   - gain R/B : AWC A/B → OSJ:4B/4C ; VAR → OSG:39/3A (mêmes encodages) ;
-    #                dans les autres modes, non pilotable ;
-    #   - température : VAR → OSI:20 (éditable) ; AWC A/B → OSJ:4A (RÉSULTAT de l'AWB,
-    #                   lecture seule).
-    # gamma noir et détail ne s'appliquent que si leur mode dédié est actif (gamma manuel,
-    # détail ON) : sinon la caméra ignore l'écriture — le garde-fou relecture le détecte.
+    # Commandes RECALÉES sur la spécification Panasonic AW-UE160 (2025-03-01) :
+    #   détail maître  : OSA:30 (61h…80h…9Fh = −31…+31). L'ancien OSJ:15 est le MASTER
+    #                    DETAIL du DOWN-CONVERTER, actif seulement en format 4K ;
+    #   black gamma    : OSA:07 (50h…80h…B0h = −48…+48). L'ancien OSI:3D est le black
+    #                    gamma du HDR PAINT (−32…+32), sans effet en SDR ;
+    #   mode de balance: OSL:2B (0 AWB A, 1 AWB B, 2 3200K, 3 5600K, 4 VAR) + ATW OSL:2A.
+    #                    L'ancienne lecture OAW supposait 2/3 = AWC A/B ; la spec donne
+    #                    1 = AWC A, 2 = AWC B. OAW reste un REPLI de lecture ;
+    #   gains R/V/B et température, SELON LE MODE (spec §8, COLOR TEMP SETTING) :
+    #       AWB A → température OSJ:4A (résultat, lecture seule), gains OSJ:4B/4D/4C (±400)
+    #       AWB B → température OSL:2F (résultat, lecture seule), gains OSL:32/34/33 (±400)
+    #       3200K/5600K/VAR → gains RGB GAIN PRESET OSL:36/37/38 (±1000),
+    #       VAR → température OSI:20 (2000…15000 K, éditable).
+    #     L'ancien OSG:39/3A (gains en VAR) n'existe pas dans la spec UE160.
+    # Encodages inchangés : température 5 hexa de tête en Kelvin ; gains centrés sur 0x800 ;
+    # gamma noir et détail centrés sur 0x80 ; chroma octet brut.
+
+    _OAW_TO_MODE = {0: "atw", 1: "awb_a", 2: "awb_b", 4: "3200", 5: "5600", 9: "var"}
+    _OSL2B_TO_MODE = {0: "awb_a", 1: "awb_b", 2: "3200", 3: "5600", 4: "var"}
 
     def _wb_mode(self):
-        """Mode balance des blancs courant (entier OAW), ou None si illisible.
-        NE JAMAIS écrire OAW : le mode est réglé au boîtier et un changement distant ne
-        tient pas. On se contente de LIRE le mode pour router les commandes painting."""
+        """Mode de balance normalisé : "atw", "awb_a", "awb_b", "3200", "5600", "var",
+        ou None si illisible. ATW (OSL:2A) prime sur le mode OSL:2B ; OAW en repli."""
         try:
-            return int(_after(self._cam("QAW"), "OAW:"))
+            if _after(self._cam("QSL:2A"), "OSL:2A:").strip() == "1":
+                return "atw"
+            return self._OSL2B_TO_MODE.get(int(_after(self._cam("QSL:2B"), "OSL:2B:"), 16))
+        except (DriverError, ValueError, TypeError):
+            pass
+        try:
+            return self._OAW_TO_MODE.get(int(_after(self._cam("QAW"), "OAW:")))
         except (DriverError, ValueError, TypeError):
             return None
 
     def _gain_rb_spec(self, mode):
-        """{clé: (query, prefix)} du gain R/B selon le mode WB, ou None si non pilotable.
-        AWC A/B (2/3) → OSJ:4B/4C ; VAR (9) → OSG:39/3A."""
-        if mode in (2, 3):
-            return {"color_gain_r": ("QSJ:4B", "OSJ:4B:"),
-                    "color_gain_b": ("QSJ:4C", "OSJ:4C:")}
-        if mode == 9:
-            return {"color_gain_r": ("QSG:39", "OSG:39:"),
-                    "color_gain_b": ("QSG:3A", "OSG:3A:")}
+        """{clé: (query, prefix)} des gains R/V/B selon le mode, avec la borne (±), ou
+        (None, 0) si non pilotable (ATW, mode illisible)."""
+        if mode == "awb_a":
+            return ({"color_gain_r": ("QSJ:4B", "OSJ:4B:"), "color_gain_g": ("QSJ:4D", "OSJ:4D:"),
+                     "color_gain_b": ("QSJ:4C", "OSJ:4C:")}, 400)
+        if mode == "awb_b":
+            return ({"color_gain_r": ("QSL:32", "OSL:32:"), "color_gain_g": ("QSL:34", "OSL:34:"),
+                     "color_gain_b": ("QSL:33", "OSL:33:")}, 400)
+        if mode in ("3200", "5600", "var"):
+            return ({"color_gain_r": ("QSL:36", "OSL:36:"), "color_gain_g": ("QSL:37", "OSL:37:"),
+                     "color_gain_b": ("QSL:38", "OSL:38:")}, 1000)
+        return (None, 0)
+
+    def _temp_spec(self, mode):
+        """(query, prefix, éditable) de la température selon le mode, ou None."""
+        if mode == "var":
+            return ("QSI:20", "OSI:20:", True)
+        if mode == "awb_a":
+            return ("QSJ:4A", "OSJ:4A:", False)
+        if mode == "awb_b":
+            return ("QSL:2F", "OSL:2F:", False)
         return None
 
+    _PAINT_SIMPLE = {"gamma_black": ("QSA:07", "OSA:07:", 0x80),
+                     "detail_level": ("QSA:30", "OSA:30:", 0x80)}
+
     def _paint_read(self, key, mode=None):
-        if mode is None:
+        if key in ("wb_color_temp", "color_gain_r", "color_gain_g", "color_gain_b") and mode is None:
             mode = self._wb_mode()
         if key == "wb_color_temp":
-            # VAR : consigne éditable (OSI:20) ; sinon : résultat de l'AWB (OSJ:4A).
-            query, prefix = (("QSI:20", "OSI:20:") if mode == 9
-                             else ("QSJ:4A", "OSJ:4A:"))
-            raw = _after(self._cam(query), prefix)
+            spec = self._temp_spec(mode)
+            if not spec:
+                return None
+            raw = _after(self._cam(spec[0]), spec[1])
             if not raw:
                 return None
             try:
-                return int(raw.split(":")[0][:5], 16)
+                return int(raw.split(":")[0][:7], 16)
             except ValueError:
                 return None
-        if key in ("color_gain_r", "color_gain_b"):
-            spec = self._gain_rb_spec(mode)
+        if key in ("color_gain_r", "color_gain_g", "color_gain_b"):
+            spec, _lim = self._gain_rb_spec(mode)
             if not spec:
                 return None
             raw = _after(self._cam(spec[key][0]), spec[key][1])
@@ -642,8 +668,7 @@ class PanasonicAW(PtzDriver):
                 return int(raw, 16)
             except ValueError:
                 return None
-        spec = {"gamma_black": ("QSI:3D", "OSI:3D:", 0x80),
-                "detail_level": ("QSJ:15", "OSJ:15:", 0x80)}.get(key)
+        spec = self._PAINT_SIMPLE.get(key)
         if not spec:
             return None
         query, prefix, off = spec
@@ -661,28 +686,31 @@ class PanasonicAW(PtzDriver):
         Envoie la commande adaptée au mode WB courant, laisse passer l'anti-rebond de la
         caméra (~0.35 s) puis relit : si la caméra a répondu une erreur (ERx) OU si la
         valeur relue diffère de la consigne, on lève une DriverError explicite. Un réglage
-        gaté (gamma manuel, détail ON, balance manuelle) remonte ainsi une ERREUR claire
+        gaté (gamma OFF, détail OFF, balance non manuelle) remonte ainsi une ERREUR claire
         dans le RCP au lieu d'un faux succès."""
         v = int(value)
-        mode = self._wb_mode()
+        mode = self._wb_mode() if key in ("wb_color_temp", "color_gain_r", "color_gain_g",
+                                          "color_gain_b") else None
         if key == "wb_color_temp":
-            if mode != 9:
+            spec = self._temp_spec(mode)
+            if not spec or not spec[2]:
                 raise DriverError("température de couleur éditable uniquement en balance "
-                                  "VAR — dans ce mode elle est le résultat de l'AWB "
+                                  "VAR — en AWB A/B elle est le résultat de l'AWB "
                                   "(lecture seule)")
-            cmd = "OSI:20:%05X:0" % max(0, min(0xFFFFF, v))
-        elif key in ("color_gain_r", "color_gain_b"):
-            spec = self._gain_rb_spec(mode)
+            cmd = "OSI:20:%05X:0" % max(2000, min(15000, v))
+        elif key in ("color_gain_r", "color_gain_g", "color_gain_b"):
+            spec, lim = self._gain_rb_spec(mode)
             if not spec:
                 raise DriverError("gain couleur non pilotable dans ce mode de balance des "
-                                  "blancs (nécessite AWC A/B ou VAR)")
+                                  "blancs (ATW actif ou mode illisible)")
+            v = max(-lim, min(lim, v))
             cmd = "%s%03X" % (spec[key][1], (v + 0x800) & 0xFFF)
         elif key == "chroma_level":
             cmd = "OSD:B0:%02X" % (v & 0xFF)
         elif key == "gamma_black":
-            cmd = "OSI:3D:%02X" % ((v + 0x80) & 0xFF)
+            cmd = "OSA:07:%02X" % ((max(-48, min(48, v)) + 0x80) & 0xFF)
         elif key == "detail_level":
-            cmd = "OSJ:15:%02X" % ((v + 0x80) & 0xFF)
+            cmd = "OSA:30:%02X" % ((max(-31, min(31, v)) + 0x80) & 0xFF)
         else:
             raise Unsupported(f"painting non inscriptible : {key}")
         # Jusqu'à trois essais : la caméra a un anti-rebond qui peut ignorer une écriture
@@ -694,41 +722,53 @@ class PanasonicAW(PtzDriver):
                 res = self._cam(cmd)
             except DriverError:
                 res = ""
-            time.sleep(0.35)
+            time.sleep(self._SETTLE_S)
             if self._paint_read(key, mode=mode) == v:
                 return res
         raise DriverError("réglage refusé par la caméra — vérifier son mode "
-                          "(ex. gamma manuel, détail ON, balance manuelle)")
+                          "(ex. gamma ON, black gamma ON, détail ON, balance manuelle)")
+
+    _SETTLE_S = 0.35
 
     # Clés colorimétriques propres à la famille UE, dans l'ordre de lecture/écriture.
     _KNEE_KEYS = ("knee_point", "knee_slope")
-    _PAINT_KEYS = ("wb_color_temp", "color_gain_r", "color_gain_b",
+    _PAINT_KEYS = ("wb_color_temp", "color_gain_r", "color_gain_g", "color_gain_b",
                    "gamma_black", "detail_level", "chroma_level")
 
     def _ue_color_params(self):
         """Params colorimétriques UE160 : knee + painting ÉDITABLES, mode-aware.
 
-        La température et le gain R/B DÉPENDENT du mode de balance des blancs courant :
-        en AWC A/B le gain est pilotable mais la température est le résultat de l'AWB
-        (lecture seule) ; en VAR les deux sont éditables. On lit le mode une fois ici pour
-        présenter l'inscriptibilité juste, sans mentir sur ce qui est pilotable."""
+        La température et les gains R/V/B DÉPENDENT du mode de balance des blancs courant
+        (cf. `_gain_rb_spec`, `_temp_spec`) : on lit le mode une fois ici pour présenter
+        l'inscriptibilité et les bornes justes, sans mentir sur ce qui est pilotable.
+
+        Détail maître, black gamma et gains recalés sur la spécification Panasonic
+        — `validated=False` tant qu'un aller-retour en direct ne les a pas confirmés."""
         mode = self._wb_mode()
-        gain_ok = mode in (2, 3, 9)
-        temp_ok = (mode == 9)
-        temp_help = ("QSI:20 / OSI:20 — consigne Kelvin en balance VAR. Aller-retour validé "
-                     "en direct sur AW-UE160." if temp_ok else
-                     "QSJ:4A — température résultant de l'AWB : lecture seule dans ce mode "
-                     "(éditable seulement en balance VAR).")
-        gain_help = ("Gain couleur centré sur 0 (hex 0x800). AWC A/B → OSJ:4B/4C, "
-                     "VAR → OSG:39/3A selon le mode courant. Aller-retour validé sur "
-                     "AW-UE160." if gain_ok else
+        gains, lim = self._gain_rb_spec(mode)
+        gain_ok = bool(gains)
+        tspec = self._temp_spec(mode)
+        temp_ok = bool(tspec and tspec[2])
+        if not gain_ok:
+            lim = 400
+        temp_help = ("OSI:20 — consigne Kelvin en balance VAR (2000…15000 K). Aller-retour "
+                     "validé en direct sur AW-UE160." if temp_ok else
+                     ("%s — température résultant de l'AWB : lecture seule dans ce mode "
+                      "(éditable seulement en balance VAR)." % tspec[1].rstrip(":")
+                      if tspec else "Pas de température lisible dans ce mode (ATW ou preset)."))
+        gain_help = ("Gain centré sur 0 (hex 0x800). AWB A → OSJ:4B/4D/4C (±400), AWB B → "
+                     "OSL:32/34/33 (±400), 3200K/5600K/VAR → OSL:36/37/38 (±1000), selon "
+                     "le mode courant (spec AW-UE160 §8)." if gain_ok else
                      "Gain couleur non pilotable dans ce mode de balance des blancs "
-                     "(nécessite AWC A/B ou VAR).")
+                     "(ATW actif ou mode illisible).")
+        gain_kw = dict(group="Balance des blancs", color=True, writable=gain_ok, bulk=gain_ok,
+                       validated=False, triplet="wbgain", role="white", min=-lim, max=lim,
+                       step=1, big=10, help=gain_help)
         return [
             param("knee_point", "Knee (point)", "int", group="Knee", color=True,
                   writable=True, bulk=True, validated=True, min=80, max=109, step=1,
                   order=70, help="QSA:20 / OSA:20 — (code + 246) / 4. Aller-retour "
-                                 "validé en direct sur AW-UE160."),
+                                 "validé en direct sur AW-UE160. Mode knee MANUAL requis."),
             param("knee_slope", "Knee (pente)", "int", group="Knee", color=True,
                   writable=True, bulk=True, validated=True, min=0, max=99, step=1,
                   order=71, help="QSA:24 / OSA:24 — code brut. Aller-retour validé "
@@ -737,30 +777,46 @@ class PanasonicAW(PtzDriver):
                   group="Balance des blancs", unit="K", color=True, writable=temp_ok,
                   bulk=temp_ok, validated=True, min=2000, max=15000, step=100,
                   order=72, help=temp_help),
-            param("color_gain_r", "Gain couleur", "int", group="Balance des blancs",
-                  color=True, writable=gain_ok, bulk=gain_ok, validated=True,
-                  triplet="wbgain", channel="R", role="white", min=-200, max=200, step=1, big=10,
-                  order=73, help=gain_help),
-            param("color_gain_b", "Gain couleur", "int", group="Balance des blancs",
-                  color=True, writable=gain_ok, bulk=gain_ok, validated=True,
-                  triplet="wbgain", channel="B", role="white", min=-200, max=200, step=1, big=10,
-                  order=74, help=gain_help),
-            param("gamma_black", "Gamma (noir)", "int", group="Gamma", color=True,
-                  writable=True, bulk=True, validated=True, min=-48, max=48, step=1,
-                  order=75, help="QSI:3D / OSI:3D — offset centré sur 0 (hex 0x80). "
-                                 "Nécessite le mode gamma manuel ; sinon l'écriture est "
-                                 "refusée (garde-fou relecture)."),
-            param("detail_level", "Niveau de détail", "int", group="Détail", color=True,
-                  writable=True, bulk=True, validated=True, min=-48, max=48, step=1,
-                  order=76, help="QSJ:15 / OSJ:15 — offset centré sur 0 (hex 0x80). "
-                                 "Nécessite le détail activé ; sinon l'écriture est "
-                                 "refusée (garde-fou relecture)."),
+            param("color_gain_r", "Gain couleur", "int", channel="R", order=73, **gain_kw),
+            param("color_gain_g", "Gain couleur", "int", channel="G", order=73, **gain_kw),
+            param("color_gain_b", "Gain couleur", "int", channel="B", order=74, **gain_kw),
+            param("gamma_black", "Black gamma (maître)", "int", group="Gamma", color=True,
+                  writable=True, bulk=True, validated=False, min=-48, max=48, step=1,
+                  order=75, help="OSA:07 — 50h…80h…B0h = −48…0…+48. Nécessite GAMMA ON et "
+                                 "BLACK GAMMA ON ; sinon l'écriture est refusée (garde-fou "
+                                 "relecture). Ancienne commande : OSI:3D, black gamma du HDR."),
+            param("detail_level", "Détail maître", "int", group="Détail", color=True,
+                  writable=True, bulk=True, validated=False, min=-31, max=31, step=1,
+                  order=76, help="OSA:30 — 61h…80h…9Fh = −31…0…+31. Nécessite le détail "
+                                 "ON. Ancienne commande : OSJ:15, détail du down-converter 4K."),
             param("chroma_level", "Chroma / saturation", "int", group="Matrice/Chroma",
                   color=True, writable=True, bulk=True, validated=True, min=0, max=255,
                   step=1, big=10, order=77,
-                  help="QSD:B0 / OSD:B0 — niveau de chroma (octet brut). Indépendant du "
-                       "mode de balance des blancs. Aller-retour validé sur AW-UE160."),
+                  help="QSD:B0 / OSD:B0 — niveau de chroma (octet brut ; spec : 1Ch…80h…A8h "
+                       "= −100 %…0…+40 %, 00h = OFF). Aller-retour validé sur AW-UE160."),
         ]
+
+    def _is_ue160(self):
+        """La table `UE_SPEC` vient de la spécification de l'AW-UE160 : elle n'est exposée
+        QU'À ce modèle (variantes de coloris comprises, « AW-UE160W/K »). Les autres UE
+        (UE150, UE100…) ont leur propre document ; leur prêter celui-ci serait deviner.
+        Modèle inconnu (avant identification) → non exposé."""
+        return "UE160" in (self.model or "").upper()
+
+    def _ue_spec_params(self):
+        """Paramètres déclaratifs AW-UE160 (`panasonic_ue_spec.UE_SPEC`)."""
+        out = []
+        for sp in UE_SPEC:
+            ex = dict(sp.extra)
+            opts = ex.pop("options", None)
+            kw = dict(group=sp.group, writable=sp.write is not None, validated=False,
+                      help=sp.help, order=ex.pop("order", 80))
+            kw["bulk"] = ex.pop("bulk", sp.write is not None)
+            if opts:
+                kw["options"] = [{"value": c, "label": l} for c, l in opts.items()]
+            kw.update(ex)
+            out.append(param(sp.key, sp.label, sp.type, **kw))
+        return out
 
     def params_schema(self):
         fam = self.family()
@@ -804,8 +860,10 @@ class PanasonicAW(PtzDriver):
                   help=("QGU / OGU — code brut (correspondance dB à établir). Vérifié AW-HE130."
                         if fam == FAMILY_HE else
                         "QSL:25 / OSL:25 en dB (code = dB + 8). Vérifié AW-UE160.")),
-            param("nd_filter", "Filtre ND (code brut)", "text", group="Image", writable=False,
-                  validated=True, help="Lecture QFT. Correspondance code → densité à établir."),
+            # Sur UE, le filtre ND est piloté par `nd_filter_sel` (OFT, table de la spec).
+            *([param("nd_filter", "Filtre ND (code brut)", "text", group="Image", writable=False,
+                     validated=True, help="Lecture QFT. Correspondance code → densité à établir.")]
+              if fam == FAMILY_HE else []),
             param("shutter", "Obturateur (code brut)", "text", group="Image", writable=False,
                   validated=True, help="Lecture QSH. Correspondance code → vitesse à établir."),
             param("zoom_pos", "Position zoom", "text", group="Optique", writable=False,
@@ -849,6 +907,8 @@ class PanasonicAW(PtzDriver):
             # Colorimétrie propre à la famille UE : knee éditable + painting en lecture
             # seule (cf. _ue_color_params). Réservée à la UE, comme les pedestals hex.
             *(self._ue_color_params() if fam == FAMILY_UE else []),
+            # Paramètres tirés de la spécification AW-UE160 (cf. panasonic_ue_spec).
+            *(self._ue_spec_params() if self._is_ue160() else []),
         ] + [
             # Une ligne de tableau par sortie physique. En LECTURE SEULE : la commande
             # d'écriture est connue (OSJ:xx), mais la liste des formats admissibles dépend
@@ -901,6 +961,10 @@ class PanasonicAW(PtzDriver):
             for pk in self._PAINT_KEYS:
                 if pk in want:
                     out[pk] = _try(lambda k=pk: self._paint_read(k))
+        if self._is_ue160():
+            spec_keys = [k for k in want if k in SPEC_BY_KEY]
+            if spec_keys:
+                out.update(self._read_spec(spec_keys))
         if "video_freq" in want:
             out["video_freq"] = _try(lambda: self.freq(refresh=True))
         for key, _lbl, query, prefix in OUTPUTS.get(self.family(), []):
@@ -908,6 +972,41 @@ class PanasonicAW(PtzDriver):
             if pkey in want:
                 out[pkey] = _try(lambda q=query, pr=prefix: self._read_out_format(q, pr))
         return out
+
+    def camdata(self):
+        """Lecture groupée de la spec (§6-6) : `/live/camdata.html`, toutes les valeurs en
+        une requête. Liste vide si la page manque (modèle plus ancien) — l'appelant retombe
+        alors sur une requête par commande."""
+        try:
+            return parse_camdata(self._get("/live/camdata.html"))
+        except DriverError:
+            return []
+
+    def _read_spec(self, keys):
+        """Valeurs des paramètres déclaratifs : d'abord dans camdata, sinon requête unitaire."""
+        lines = self.camdata()
+        out = {}
+        for k in keys:
+            sp = SPEC_BY_KEY[k]
+            raw = spec_lookup(lines, sp.resp) if lines else None
+            if raw is None:
+                def _one(sp=sp):
+                    res = self._ptz(sp.query) if sp.chan == "ptz" else self._cam(sp.query)
+                    return spec_lookup([res.strip()], sp.resp)
+                raw = _try(_one)
+            out[k] = spec_decode(sp, raw)
+        return out
+
+    def _write_spec(self, key, value):
+        sp = SPEC_BY_KEY[key]
+        if sp.write is None:
+            raise Unsupported(f"paramètre en lecture seule : {key}")
+        try:
+            data = spec_encode(sp, value)
+        except ValueError as e:
+            raise DriverError(str(e)) from e
+        cmd = sp.write + data
+        return self._ptz(cmd) if sp.chan == "ptz" else self._cam(cmd)
 
     def _read_out_format(self, query, prefix):
         """Format d'une sortie, traduit en libellé. `FF` = sortie inactive sur la UE160 :
@@ -939,6 +1038,8 @@ class PanasonicAW(PtzDriver):
         if key in self._PAINT_KEYS:
             # Painting UE : écriture mode-aware avec vérification par relecture.
             return self._paint_write(key, value)
+        if key in SPEC_BY_KEY and self._is_ue160():
+            return self._write_spec(key, value)
         if key == "auto_focus":
             return self._ptz("#D1" + ("1" if value else "0"))
         if key == "preset_speed":

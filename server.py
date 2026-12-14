@@ -27,6 +27,7 @@ import os
 import threading
 import time
 import traceback
+import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -271,16 +272,56 @@ def _run_bulk(cams, fn):
 
 
 # --------------------------------------------------------------------------- Ember+
-# Contribution au SERVICE Ember+ global (services/emberplus). L'arbre `ember/tree` doit se
-# construire SANS I/O caméra : le service le balaie toutes les 5 s et saute un contributeur
-# qui met plus de 10 s. Un rafraîchisseur de fond LENT (EMBER_POLL) relève les valeurs
-# pilotables (marche/veille, format vidéo) des caméras JOIGNABLES et les met en cache ;
-# l'arbre lit le cache, les écritures partent en direct et rafraîchissent la caméra touchée.
-EMBER_POLL = max(10, int(os.environ.get("EMBER_POLL") or 30))
-_ember_vals = {}                 # {cam_id: {power, format, format_options, preset_range}}
+# Contribution au SERVICE Ember+ global (services/emberplus). L'arbre `ember/tree` se construit
+# SANS I/O caméra : le service le balaie à chaque tour de son pousseur et saute un contributeur
+# qui met plus de 10 s.
+#
+# Rafraîchissement — MÊME RÈGLE QUE LA COUCHE IPG (plugins cde1922 / newt) :
+#   * aucun relevé autonome : c'est la demande de l'arbre par le service qui déclenche la
+#     relecture. Le service ne ré-agrège que s'il a des ABONNÉS, au rythme de son réglage
+#     `emberplus_push_interval` (5 s par défaut, réglable depuis le contrôleur) — une caméra
+#     n'est donc interrogée que si quelqu'un regarde ;
+#   * l'arbre sert TOUJOURS le cache (jamais d'attente réseau) ; une entrée plus vieille que
+#     EMBER_TTL_S relance une lecture EN FOND ;
+#   * un échec de lecture se retient EMBER_FAIL_TTL_S : une caméra muette n'est pas re-sondée
+#     à chaque tour (et le service n'attend jamais son timeout) ;
+#   * une écriture relit aussitôt la clé écrite.
+#
+# Publication — l'arbre n'est REPUBLIÉ que si un paramètre a CHANGÉ :
+#   * le service compare chaque arbre au précédent et n'émet que les feuilles dont la valeur a
+#     bougé, rien du tout si rien n'a bougé — MAIS un chemin ajouté ou retiré lui fait renvoyer
+#     l'arbre ENTIER à tous les abonnés. La STRUCTURE est donc figée : une feuille, une fois
+#     apparue, ne disparaît plus (lecture ratée, valeur momentanément hors liste, paramètre que
+#     le pilote ne déclare plus dans le mode courant → dernière valeur connue, conservée) ;
+#   * cette dernière forme connue (schéma + valeurs) est PERSISTÉE (EMBER_CACHE_FILE) : après un
+#     redémarrage de l'outil, l'arbre ressort identique au lieu de « réapparaître » ;
+#   * quand une lecture de fond trouve un changement, l'outil le SIGNALE au service
+#     (`POST /api/ember/notify`, jeton `emberplus_notify_token`) : la valeur part tout de suite,
+#     sans attendre le tour suivant. Sans jeton, elle part au tour suivant du service. Une
+#     lecture sans changement ne signale rien.
+EMBER_TTL_S = 3.0               # comme le cache d'arbre du CDE 1922
+EMBER_FAIL_TTL_S = 20.0         # comme la rétention d'échec du Newt
+EMBER_PARAMS_NODE = 200         # nœud « Parametres » sous chaque caméra (100 = Mémoires)
+EMBER_IDS_FILE = os.path.join(fleet.DATA_DIR, "ember_ids.json")
+EMBER_CACHE_FILE = os.path.join(fleet.DATA_DIR, "ember_cache.json")
+# Rappel de l'app hôte (alias ajouté par le cœur au lancement du conteneur) — même schéma que
+# le service Mail chez switch_ports. Le jeton est le réglage GLOBAL du service Ember+, injecté
+# en variable d'env (docker.env_settings) : un redéploiement de l'outil est nécessaire après
+# l'avoir renseigné.
+APP_URL = (os.environ.get("BT_APP_URL") or "http://host.docker.internal:5000").rstrip("/")
+EMBER_NOTIFY_TOKEN = os.environ.get("EMBERPLUS_NOTIFY_TOKEN") or ""
+
+# {cam_id: {"ts", "fail_ts", "schema", "values", "preset_range", "caps"}}
+_ember_vals = {}
+_ember_shown = {}                # {(cam_id, clé): dernière feuille émise} — structure figée
+_ember_notify_state = {"warned": False}
+_ember_inflight = set()          # caméras dont une lecture de fond est en cours
+_ember_slots = threading.BoundedSemaphore(BULK_WORKERS)
 _ember_panel_vals = {}           # {panel_id: {pos: cam_id|None}} — affectation des boutons
 _ember_src = {}                  # {n° de source Ember+ : cam_id} — reconstruit à chaque arbre
 _ember_lock = threading.Lock()
+_ember_ids_lock = threading.Lock()
+_ember_save_lock = threading.Lock()  # fleet._write a un temporaire à nom FIXE : un écrivain à la fois
 
 
 # Numérotation des CIBLES de la matrice (colonnes), telle que demandée : 1..GRID_CAMERAS =
@@ -304,6 +345,327 @@ def _ember_get(cam_id):
     with _ember_lock:
         v = _ember_vals.get(cam_id)
         return dict(v) if v else {}
+
+
+# ---- identifiants Ember+ STABLES ------------------------------------------------------------
+# Un numéro Ember+ est un CHEMIN de contrôleur : un pupitre qui a mémorisé « 1.3.200.4.7 » doit
+# retrouver le même réglage demain. Le numéroter par sa position dans `params_schema()` le
+# ferait glisser dès qu'un pilote ajoute ou masque un paramètre (modèle, sortie, firmware).
+# Chaque clé de paramètre et chaque groupe reçoit donc un numéro au premier passage, PERSISTÉ
+# et jamais réattribué — même règle que les emplacements de Bobi.Studio. Le numéro d'une clé
+# est le même sur toutes les caméras.
+
+def _ember_ids_load():
+    d = fleet._read(EMBER_IDS_FILE, {})
+    if not isinstance(d, dict):
+        d = {}
+    d.setdefault("groups", {})
+    d.setdefault("params", {})
+    return d
+
+
+def _ember_assign_ids(groups, keys):
+    """{groupe: id}, {clé: id} pour les noms donnés ; attribue (et persiste) les nouveaux."""
+    with _ember_ids_lock:
+        d = _ember_ids_load()
+        dirty = False
+        for table, names in (("groups", groups), ("params", keys)):
+            t = d[table]
+            nxt = max([int(v) for v in t.values()] or [0]) + 1
+            for n in names:
+                if n not in t:
+                    t[n] = nxt
+                    nxt += 1
+                    dirty = True
+        if dirty:
+            fleet._write(EMBER_IDS_FILE, d)
+        return dict(d["groups"]), dict(d["params"])
+
+
+def _ember_ident(text):
+    """Identifiant Ember+ sûr : ASCII, sans espace ni ponctuation (cf. service, §12.13).
+    VSM affiche l'identifiant quand la description manque : le libellé lisible va donc en
+    description, l'identifiant reste un nom de chemin."""
+    s = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode()
+    out = "".join(c if c.isalnum() else "_" for c in s).strip("_")
+    while "__" in out:
+        out = out.replace("__", "_")
+    return out or "x"
+
+
+# ---- conversion paramètre de pilote ↔ feuille Ember+ ----------------------------------------
+_EMBER_TYPES = {"bool": "bool", "int": "int", "float": "real", "text": "string"}
+
+
+def _ember_enum_index(options, value):
+    """Index Ember+ de `value` dans les options du pilote, ou None si elle n'y est pas.
+    Le service transporte une énumération comme un INDEX (à l'affichage comme à l'écriture)."""
+    for i, o in enumerate(options or []):
+        if o.get("value") == value or str(o.get("value")) == str(value):
+            return i
+    return None
+
+
+def _ember_leaf(p, value, cam_id, pid):
+    """Feuille Ember+ d'un paramètre de pilote, ou None si sa valeur n'est pas connue.
+    On n'invente JAMAIS une valeur : un réglage que la caméra n'a pas rendu n'apparaît pas
+    (il apparaîtra au tour où il sera lu)."""
+    if value is None:
+        return None
+    t = p.get("type")
+    leaf = {"id": pid, "label": _ember_ident(p.get("key")),
+            "writable": bool(p.get("writable")),
+            "ref": {"cam": cam_id, "field": "param", "key": p.get("key")}}
+    desc = p.get("label") or p.get("key")
+    if p.get("output"):
+        desc += " — " + p["output"]
+    if p.get("unit"):
+        desc += " (%s)" % p["unit"]
+    if p.get("validated") is False:
+        desc += " [non validé]"
+    leaf["desc"] = desc
+    if t == "enum":
+        idx = _ember_enum_index(p.get("options"), value)
+        if idx is None:
+            return None                       # valeur hors liste : rien de vrai à montrer
+        leaf.update(type="enum", value=idx,
+                    enum=[{"value": i, "label": str(o.get("label", o.get("value")))}
+                          for i, o in enumerate(p.get("options") or [])])
+        return leaf
+    et = _EMBER_TYPES.get(t, "string")
+    try:
+        if et == "bool":
+            v = bool(value)
+        elif et == "int":
+            v = int(value)
+        elif et == "real":
+            v = float(value)
+        else:
+            v = str(value)
+    except (TypeError, ValueError):
+        return None
+    leaf.update(type=et, value=v)
+    if et == "string" and t not in _EMBER_TYPES:
+        leaf["writable"] = False              # type inconnu : lisible, jamais écrit en aveugle
+    for b in ("min", "max"):
+        if p.get(b) is not None and et in ("int", "real"):
+            leaf[b] = p[b]
+    return leaf
+
+
+def _ember_from_leaf(p, value):
+    """Valeur Ember+ reçue → valeur attendue par `write_param` (bornes : c'est le pilote)."""
+    t = p.get("type")
+    if t == "enum":
+        opts = p.get("options") or []
+        if isinstance(value, str) and not value.lstrip("-").isdigit():
+            for o in opts:                    # tolère un libellé (consumer non-VSM)
+                if value in (o.get("label"), o.get("value")):
+                    return o.get("value")
+            raise ValueError("valeur hors liste : %s" % value)
+        i = int(value)
+        if not 0 <= i < len(opts):
+            raise ValueError("index hors liste : %s" % i)
+        return opts[i].get("value")
+    if t == "bool":
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "on", "yes")
+        return bool(value)
+    if t == "int":
+        return int(value)
+    if t == "float":
+        return float(value)
+    return value
+
+
+# Déjà exposés à leur place historique sur le nœud caméra (ids 10 et 11) : pas de doublon.
+_EMBER_TOP_KEYS = ("power", "video_format")
+
+
+def _ember_keep(cam_id, key, leaf):
+    """Feuille à émettre : la neuve si on sait la construire, sinon la DERNIÈRE émise. Une
+    feuille ne disparaît donc jamais une fois apparue — un chemin retiré ferait renvoyer tout
+    l'arbre à tous les abonnés. Ne fabrique rien : sans feuille passée, rien n'est émis."""
+    k = (cam_id, key)
+    with _ember_lock:
+        if leaf is not None:
+            _ember_shown[k] = leaf
+            return leaf
+        return _ember_shown.get(k)
+
+
+def _ember_param_nodes(cam_id, entry):
+    """Nœuds « groupe » du nœud Paramètres : TOUS les paramètres connus du pilote."""
+    schema = [p for p in (entry.get("schema") or []) if p.get("key") not in _EMBER_TOP_KEYS]
+    values = entry.get("values") or {}
+    if not schema:
+        return []
+    order = []
+    for p in schema:
+        g = p.get("group") or "Général"
+        if g not in order:
+            order.append(g)
+    gids, pids = _ember_assign_ids(order, [p["key"] for p in schema])
+    nodes = []
+    for g in order:
+        params = []
+        for p in schema:
+            if (p.get("group") or "Général") != g:
+                continue
+            leaf = _ember_keep(cam_id, p["key"],
+                               _ember_leaf(p, values.get(p["key"]), cam_id, pids[p["key"]]))
+            if leaf:
+                params.append(leaf)
+        if params:
+            nodes.append({"id": gids[g], "label": _ember_ident(g), "desc": g, "params": params})
+    return nodes
+
+
+# ---- lecture (en fond, déclenchée par l'arbre) ------------------------------------------------
+
+def _ember_read(cam):
+    """Relit TOUT ce que l'arbre expose d'une caméra. I/O : jamais depuis `ember/tree`."""
+    drv = fleet.driver_for(cam)
+    caps = drv.capabilities()
+    schema = drv.params_schema() if drivers.CAP_PARAMS in caps else []
+    keys = [p["key"] for p in schema]
+    if drivers.CAP_POWER in caps and "power" not in keys:
+        keys.append("power")
+    values = drv.read_params(keys) if keys else {}
+    return {"schema": schema, "values": values or {}, "caps": sorted(caps),
+            "preset_range": (list(type(drv).PRESET_RANGE)
+                             if drivers.CAP_PRESETS in caps else None)}
+
+
+def _ember_merge(old, new):
+    """Fusionne une lecture dans l'entrée connue, SANS jamais rien retirer :
+    - schéma : l'ordre du pilote courant, puis les paramètres qu'il ne déclare plus (mode de
+      balance, sortie…), gardés en LECTURE SEULE avec leur dernière valeur ;
+    - valeurs : une valeur non lue (None) ne remplace pas la dernière connue."""
+    cur = {p["key"] for p in new.get("schema") or []}
+    schema = list(new.get("schema") or [])
+    for p in old.get("schema") or []:
+        if p.get("key") not in cur:
+            schema.append(dict(p, writable=False))
+    values = dict(old.get("values") or {})
+    for k, v in (new.get("values") or {}).items():
+        if v is not None:
+            values[k] = v
+    return {"schema": schema, "values": values,
+            "caps": new.get("caps") or old.get("caps") or [],
+            "preset_range": new.get("preset_range") or old.get("preset_range")}
+
+
+_EMBER_SHAPE = ("schema", "values", "caps", "preset_range")
+
+
+def _ember_cache_load():
+    """Recharge la dernière forme connue de chaque caméra (sans horodatage : elle sera relue)."""
+    d = fleet._read(EMBER_CACHE_FILE, {})
+    if not isinstance(d, dict):
+        return
+    with _ember_lock:
+        for cid, e in d.items():
+            if isinstance(e, dict):
+                _ember_vals[cid] = {k: e.get(k) for k in _EMBER_SHAPE}
+
+
+def _ember_cache_save():
+    with _ember_lock:
+        d = {cid: {k: e.get(k) for k in _EMBER_SHAPE}
+             for cid, e in _ember_vals.items() if e.get("schema") is not None}
+    try:
+        with _ember_save_lock:
+            fleet._write(EMBER_CACHE_FILE, d)
+    except OSError as e:
+        print(f"ptz(ember) : cache non écrit : {e}", flush=True)
+
+
+def _ember_notify():
+    """Signale au service Ember+ qu'une valeur a changé : il relit CET outil et n'émet que la
+    différence. En fond, jamais bloquant ; sans jeton, rien (le tour suivant du service la
+    portera)."""
+    if not EMBER_NOTIFY_TOKEN:
+        return False
+
+    def go():
+        try:
+            import requests
+            r = requests.post(f"{APP_URL}/api/ember/notify", json={"type": "ptz"},
+                              headers={"X-BT-Ember-Token": EMBER_NOTIFY_TOKEN}, timeout=5)
+            ok = r.status_code < 400
+            err = None if ok else "HTTP %d" % r.status_code
+        except Exception as e:                       # noqa: BLE001
+            ok, err = False, str(e)
+        if not ok and not _ember_notify_state["warned"]:
+            _ember_notify_state["warned"] = True     # une fois : pas un journal par tour
+            print(f"ptz(ember) : signalement au service impossible ({APP_URL}) : {err}",
+                  flush=True)
+        elif ok:
+            _ember_notify_state["warned"] = False
+
+    threading.Thread(target=go, daemon=True).start()
+    return True
+
+
+def _ember_store(cid, new):
+    """Range une lecture ; persiste et signale SEULEMENT si la forme ou une valeur a changé.
+    Renvoie True s'il y a eu changement."""
+    with _ember_lock:
+        old = _ember_vals.get(cid) or {}
+        merged = _ember_merge(old, new)
+        changed = any(merged.get(k) != old.get(k) for k in _EMBER_SHAPE)
+        merged["ts"] = time.monotonic()
+        merged["fail_ts"] = None
+        _ember_vals[cid] = merged
+    if changed:
+        _ember_cache_save()
+        _ember_notify()
+    return changed
+
+
+def _ember_refresh_one(cam):
+    """Lecture de fond d'UNE caméra ; résultat dans le cache. Ne lève jamais."""
+    cid = cam.get("id")
+    try:
+        _ember_store(cid, _ember_read(cam))
+    except Exception as e:                           # noqa: BLE001
+        with _ember_lock:
+            old = _ember_vals.setdefault(cid, {})
+            old["fail_ts"] = time.monotonic()        # on garde les dernières valeurs connues
+        print(f"ptz(ember) : lecture {cam.get('name') or cam.get('host')} : {e}", flush=True)
+    finally:
+        with _ember_lock:
+            _ember_inflight.discard(cid)
+
+
+def _ember_kick(cams):
+    """Appelé par `ember/tree` : relance EN FOND la lecture des caméras dont le cache a vieilli.
+    Retourne aussitôt. Une seule lecture en vol par caméra ; BULK_WORKERS au plus en tout."""
+    now = time.monotonic()
+    todo = []
+    with _ember_lock:
+        for cam in cams:
+            cid = cam.get("id")
+            if cid in _ember_inflight or not cam.get("enabled", True):
+                continue
+            if not fleet.status_of(cid).get("reachable"):
+                continue                             # machine éteinte : rien à sonder
+            e = _ember_vals.get(cid) or {}
+            if e.get("fail_ts") and now - e["fail_ts"] < EMBER_FAIL_TTL_S:
+                continue
+            if e.get("ts") and now - e["ts"] < EMBER_TTL_S:
+                continue
+            _ember_inflight.add(cid)
+            todo.append(cam)
+
+    def run(c):
+        with _ember_slots:
+            _ember_refresh_one(c)
+
+    for cam in todo:
+        threading.Thread(target=run, args=(cam,), daemon=True).start()
+    return len(todo)
 
 
 # Métadonnées de la matrice, figées à chaque construction de l'arbre pour interpréter les
@@ -359,56 +721,6 @@ def _ember_propagate(numbers):
                     _ember_push_button(panel, button, n)
                 except Exception:                    # noqa: BLE001 — un pupitre muet ne bloque pas
                     pass
-
-
-def _ember_refresh_one(cam):
-    """Relève les valeurs pilotables d'UNE caméra et les met en cache. Fait de l'I/O — donc
-    JAMAIS appelé depuis `ember/tree`, seulement par le rafraîchisseur de fond ou juste après
-    une écriture. Un échec est avalé : il ne doit pas casser la boucle ni l'écriture."""
-    try:
-        drv = fleet.driver_for(cam)
-        caps = drv.capabilities()
-        entry = {}
-        want = ["power"] if drivers.CAP_POWER in caps else []
-        vf = None
-        if drivers.CAP_PARAMS in caps:
-            vf = {p["key"]: p for p in drv.params_schema()}.get("video_format")
-            if vf and vf.get("writable"):
-                want.append("video_format")
-        vals = drv.read_params(want) if want else {}
-        if "power" in want:
-            entry["power"] = vals.get("power")
-        if vf and vf.get("writable"):
-            entry["format"] = vals.get("video_format")
-            entry["format_options"] = [o["label"] for o in vf.get("options", [])]
-        if drivers.CAP_PRESETS in caps:
-            entry["preset_range"] = list(type(drv).PRESET_RANGE)
-        with _ember_lock:
-            _ember_vals[cam.get("id")] = entry
-    except Exception:                                # noqa: BLE001
-        pass
-
-
-def _ember_poll_once():
-    # Seules les caméras/pupitres JOIGNABLES (état de la surveillance) sont relevés : sonder
-    # une machine éteinte imposerait un timeout à chaque tour pour rien.
-    cams = [c for c in fleet.load_cameras()
-            if c.get("enabled", True) and fleet.status_of(c.get("id")).get("reachable")]
-    if cams:
-        _run_bulk(cams, _ember_refresh_one)          # parallèle borné, échecs isolés
-    # Le tally des boutons de pupitre vient du stockage « bouton → numéro » (panel_fleet),
-    # pas d'une lecture matérielle : rien à relever ici pour la matrice.
-
-
-def _ember_start_poller():
-    def loop():
-        while True:
-            try:
-                _ember_poll_once()
-            except Exception as e:                   # noqa: BLE001
-                print(f"ptz(ember) : tour de relevé en échec : {e}", flush=True)
-            time.sleep(EMBER_POLL)
-    threading.Thread(target=loop, daemon=True).start()
 
 
 # --------------------------------------------------------------------------- HTTP
@@ -1548,32 +1860,48 @@ class Handler(BaseHTTPRequestHandler):
     def _ember_tree(self):
         idents = fleet.load_identities()
         cams = fleet.load_cameras()
+        _ember_kick(cams)            # relectures de fond pour le tour suivant — jamais attendues
         # -- groupe pilotage caméra --
         cam_nodes = []
         for idx, cam in enumerate(cams, start=1):
             cid = cam.get("id")
             ev = _ember_get(cid)
             st = fleet.status_of(cid)
+            vals = ev.get("values") or {}
+            schema = {p["key"]: p for p in (ev.get("schema") or [])}
             params = [{"id": 1, "label": "Numéro", "type": "string",
                        "value": ("" if cam.get("cam_number") is None else str(cam["cam_number"])),
                        "writable": False},
                       {"id": 2, "label": "Joignable", "type": "bool",
                        "value": bool(st.get("reachable")), "writable": False}]
+            # Toujours émis, même vide : une feuille qui apparaît plus tard est un changement de
+            # STRUCTURE, que le service paie d'un renvoi complet de l'arbre.
             model = (idents.get(cid) or {}).get("model") or cam.get("model") or ""
-            if model:
-                params.append({"id": 3, "label": "Modèle", "type": "string",
-                               "value": model, "writable": False})
-            if "power" in ev:
-                params.append({"id": 10, "label": "Marche", "type": "bool",
-                               "value": bool(ev.get("power")), "writable": True,
-                               "ref": {"cam": cid, "field": "power"}})
-            opts = ev.get("format_options") or []
-            if opts:
-                cur = ev.get("format")
-                params.append({"id": 11, "label": "Format vidéo", "type": "enum",
-                               "value": cur if cur in opts else opts[0], "writable": True,
-                               "enum": [{"value": f, "label": f} for f in opts],
-                               "ref": {"cam": cid, "field": "format"}})
+            params.append({"id": 3, "label": "Modèle", "type": "string",
+                           "value": model, "writable": False})
+            leaf = None
+            if drivers.CAP_POWER in (ev.get("caps") or []) and vals.get("power") is not None:
+                leaf = {"id": 10, "label": "Marche", "type": "bool",
+                        "value": bool(vals.get("power")), "writable": True,
+                        "ref": {"cam": cid, "field": "power"}}
+            leaf = _ember_keep(cid, "#power", leaf)
+            if leaf:
+                params.append(leaf)
+            leaf = None
+            vf = schema.get("video_format")
+            if vf and vf.get("writable") and vf.get("options"):
+                # Index, pas libellé : le service transporte une énumération par son rang.
+                # (On y mettait autrefois le libellé, que le service ramenait à 0.)
+                i = _ember_enum_index(vf["options"], vals.get("video_format"))
+                if i is not None:
+                    leaf = {"id": 11, "label": "Format vidéo", "type": "enum",
+                            "value": i, "writable": True,
+                            "enum": [{"value": n, "label": str(o.get("label"))}
+                                     for n, o in enumerate(vf["options"])],
+                            "ref": {"cam": cid, "field": "format"}}
+            leaf = _ember_keep(cid, "#format", leaf)
+            if leaf:
+                params.append(leaf)
             sub = []
             pr = ev.get("preset_range")
             if pr:
@@ -1582,6 +1910,10 @@ class Handler(BaseHTTPRequestHandler):
                 sub.append({"id": 100, "label": "Mémoires", "params": [
                     {"id": 1, "label": "Rappeler", "type": "enum", "value": 0, "writable": True,
                      "enum": enum, "ref": {"cam": cid, "field": "preset"}}]})
+            groups = _ember_param_nodes(cid, ev)
+            if groups:
+                sub.append({"id": EMBER_PARAMS_NODE, "label": "Parametres",
+                            "desc": "Paramètres", "nodes": groups})
             cam_nodes.append({"id": idx, "label": cam.get("name") or cam.get("host"),
                               "desc": cam.get("host") or "", "params": params, "nodes": sub})
 
@@ -1643,26 +1975,56 @@ class Handler(BaseHTTPRequestHandler):
             "ref": {"m": "grid"}}}
 
     def _ember_set(self, body):
-        """Écritures des PARAMÈTRES caméra (marche/format/mémoire). La grille (numéros +
-        boutons) passe, elle, par `ember/connect` (matrice)."""
+        """Écritures des PARAMÈTRES caméra (marche, format, mémoire, et tout paramètre du
+        pilote via `write_param`). La grille (numéros + boutons) passe par `ember/connect`."""
         ref = body.get("ref") or {}
         val = body.get("value")
         cam = fleet.get(ref.get("cam"))
         if not cam:
             return self._send(404, {"error": "caméra inconnue"})
         drv = fleet.driver_for(cam)
+        cid = cam.get("id")
         field = ref.get("field")
+        written = None                    # clé à relire après écriture
         if field == "power":
-            drv.power(bool(val))
-        elif field == "format":
-            drv.write_param("video_format", val)
+            drv.power(_ember_from_leaf({"type": "bool"}, val))
+            written = "power"
+        elif field in ("format", "param"):
+            key = "video_format" if field == "format" else ref.get("key")
+            p = {q["key"]: q for q in (_ember_get(cid).get("schema") or [])}.get(key)
+            if p is None:                 # cache froid (redémarrage) : le pilote fait foi
+                p = {q["key"]: q for q in drv.params_schema()}.get(key)
+            if p is None:
+                return self._send(404, {"error": "paramètre inconnu : %s" % key})
+            if not p.get("writable"):
+                return self._send(400, {"error": "paramètre en lecture seule : %s" % key})
+            try:
+                value = _ember_from_leaf(p, val)
+            except (TypeError, ValueError) as e:
+                return self._send(400, {"error": str(e)})
+            drv.write_param(key, value)   # bornes et codage : le pilote (DriverError → 502)
+            written = key
         elif field == "preset":
             n = int(val or 0)
             if n > 0:
                 drv.recall_preset(n)
         else:
             return self._send(400, {"error": "champ Ember+ inconnu"})
-        _ember_refresh_one(cam)      # relit pour refléter le nouvel état au prochain balayage
+        if written:
+            # Relit la SEULE clé écrite : la valeur que la caméra confirme part dans la
+            # ré-agrégation que le service lance juste après ce `set`. Un échec de relecture
+            # n'annule pas l'écriture, qui a réussi.
+            try:
+                got = drv.read_params([written]).get(written)
+                if got is not None:
+                    with _ember_lock:
+                        e = _ember_vals.setdefault(cid, {})
+                        changed = (e.get("values") or {}).get(written) != got
+                        e.setdefault("values", {})[written] = got
+                    if changed:
+                        _ember_cache_save()   # pas de signalement : le service relit déjà
+            except Exception:             # noqa: BLE001
+                pass
         return self._send(200, {"ok": True})
 
     def _ember_connect(self, body):
@@ -1734,7 +2096,7 @@ def main():
     os.makedirs(fleet.DATA_DIR, exist_ok=True)
     fleet.start_poller()
     panel_fleet.start_poller()
-    _ember_start_poller()
+    _ember_cache_load()
     print(f"ptz : prêt sur :{PORT} (data={fleet.DATA_DIR}, "
           f"surveillance={fleet.POLL_INTERVAL}s, pilotes={[d['kind'] for d in drivers.catalog()]}, "
           f"pupitres={[d['kind'] for d in panels.catalog()]})",
