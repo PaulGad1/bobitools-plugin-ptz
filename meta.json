@@ -1,6 +1,11 @@
 {
   "changelog": [
     {
+      "version": "0.32.0",
+      "date": "2026-12-14",
+      "notes": "Contribution de PaulGad1 (PR #1). Panasonic AW-UE160 : 48 paramètres tirés de la spécification Panasonic (tally, mire, nom caméra, iris %, AGC, obturateur, balance, gamma/black gamma, knee, white clip, DRS, DNR, flare, matrice, ND, stabilisateur), lus en une requête par /live/camdata.html ; détail maître OSA:30, black gamma OSA:07 et gains de balance routés selon le mode (AWB A/B, presets/VAR), recalés sur la spec. Tout est marqué ⚠ non validé tant qu'un essai sur caméra réelle ne l'a pas confirmé. Ember+ : nœud « Parametres » sous chaque caméra avec tous les paramètres du pilote, numéros stables ; « Format vidéo » envoie enfin le rang et non le libellé ; relecture à la demande du service au lieu d'un relevé autonome, et signalement des changements (jeton emberplus_notify_token, redéployer l'outil après l'avoir renseigné)."
+    },
+    {
       "version": "0.31.4",
       "date": "2026-08-07",
       "notes": "CCU Sony : l'iris est affiché en % D'OUVERTURE (0-100) au lieu d'un F-stop. Ce protocole n'expose que la COMMANDE d'iris (le drive), pas le F-number remonté par l'objectif (que le RCP, lui, affiche) — et le drive sature à l'ouverture. Un F-stop fidèle est donc impossible et serait de toute façon propre à chaque optique. Le % d'ouverture est honnête et valable pour toutes les optiques ; le contrôle du diaphragme est inchangé. L'UI n'affiche plus de F-stop quand le param déclare une unité %."
