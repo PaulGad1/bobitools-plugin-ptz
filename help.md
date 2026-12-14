@@ -468,6 +468,24 @@ L'outil s'annonce dans le **service Ember+ global** (`"ember": true`). Il expose
 | **Marche** | marche / veille, inscriptible |
 | **Format vidéo** | liste des formats de la fréquence courante, inscriptible |
 | **Mémoires → Rappeler** | rappelle une mémoire (déplace la caméra), inscriptible |
+| **Parametres → \<groupe\> → \<paramètre\>** | **tous** les paramètres que le pilote déclare pour cette caméra (onglet Paramètres / RCP), un nœud par groupe |
+
+Le nœud **Parametres** (n° 200) reprend, pour chaque caméra, la liste complète de son pilote :
+il dépend donc du modèle (une AW-UE160 en montre beaucoup plus qu'une HE130). Règles :
+
+- **identifiant** = clé technique du paramètre (`tally_red`, `master_gamma`…), **description**
+  = libellé lisible, suivi de l'unité, de la sortie vidéo concernée et de « [non validé] »
+  si la commande n'a pas encore été confirmée sur du matériel réel ;
+- **numéros stables** : chaque groupe et chaque clé reçoit un numéro au premier passage,
+  conservé (`ember_ids.json` dans les données de l'outil) et jamais réattribué ; une clé a le
+  même numéro sur toutes les caméras. Un chemin mémorisé par le contrôleur ne glisse donc pas
+  quand un pilote ajoute un paramètre ;
+- **énumérations** transportées par leur rang, comme le veut le service ;
+- **écriture** par le même chemin que l'interface (`write_param`) : bornes et codage contrôlés
+  par le pilote, une valeur refusée revient en erreur au contrôleur ; la valeur relue sur la
+  caméra est renvoyée au tour suivant ;
+- un paramètre dont la caméra **n'a pas rendu de valeur** n'apparaît pas (jamais de valeur
+  inventée) ; il apparaît au tour où il est lu.
 
 **2. La grille, en UNE MATRICE à points de croisement** (nœud **Grille caméras**) — forme
 native VSM. Deux familles de sources et deux familles de cibles ; seuls deux croisements ont
@@ -530,13 +548,37 @@ caméra, **tous les boutons portant le n°3 sont ré-écrits automatiquement** v
 Les écritures de la matrice arrivent par `ember/connect` ; celles des paramètres caméra par
 `ember/set`.
 
-> **Contrainte du service, respectée par construction** : le service balaie `ember/tree`
-> toutes les 5 s et **saute tout contributeur qui met plus de 10 s**. L'arbre se construit
-> donc **sans jamais interroger les caméras** (~4 ms) : un **rafraîchisseur de fond** lent
-> (réglage `EMBER_POLL`, 30 s par défaut) relève marche/veille et format des caméras
-> **joignables** et les met en cache. Les écritures, elles, partent **en direct** et
-> rafraîchissent aussitôt la caméra concernée. Une caméra injoignable reste dans l'arbre,
-> marquée non joignable, sans ses contrôles pilotables.
+> **Rafraîchissement — même règle que la couche IPG** (CDE 1922, Newt). Le service balaie
+> `ember/tree` au rythme de son réglage `emberplus_push_interval` (5 s par défaut, réglable
+> depuis le contrôleur), **seulement s'il a des abonnés**, et saute un contributeur qui met
+> plus de 10 s. Donc :
+>
+> - l'arbre se construit **sans jamais attendre une caméra** : il sert le cache ;
+> - chaque demande de l'arbre relance **en fond** la lecture des caméras **joignables** dont le
+>   cache a plus de **3 s**. Aucun relevé autonome : sans contrôleur abonné, les caméras ne
+>   sont pas interrogées pour Ember+ ;
+> - une lecture en échec est retenue **20 s** avant d'être retentée ;
+> - une écriture part **en direct** et relit aussitôt la clé écrite.
+>
+> **Publication — seulement quand un paramètre change.** Le service n'émet que les feuilles
+> dont la valeur a bougé, et rien si rien n'a bougé ; mais un chemin ajouté ou retiré lui fait
+> renvoyer **l'arbre entier** à tous les abonnés. L'outil fige donc la structure :
+>
+> - une feuille apparue **ne disparaît plus** : lecture ratée, valeur hors liste, paramètre que
+>   le pilote ne déclare plus dans le mode courant (il passe alors en lecture seule) → dernière
+>   valeur connue ; « Modèle » est émis même vide ;
+> - la dernière forme connue de chaque caméra est **conservée** (`ember_cache.json`) : après un
+>   redémarrage de l'outil, l'arbre ressort identique ;
+> - quand une lecture trouve un **changement**, l'outil le **signale** au service
+>   (`POST /api/ember/notify`) et la valeur part aussitôt ; une lecture sans changement ne
+>   signale rien. Il faut pour cela le jeton du service Ember+ (réglage
+>   `emberplus_notify_token`, injecté dans le conteneur : **redéployer l'outil** après l'avoir
+>   renseigné). Sans jeton, la valeur part au tour suivant du service.
+>
+> Seuls l'ajout ou le retrait d'une caméra, ou la toute première apparition d'un paramètre,
+> changent encore la structure. Une caméra injoignable reste dans l'arbre, marquée non
+> joignable, avec ses dernières valeurs connues. (Auparavant, un relevé autonome
+> `EMBER_POLL` lisait marche et format toutes les 30 s ; il a été retiré.)
 
 ## Grille (numéros + boutons des pupitres)
 

@@ -33,7 +33,8 @@
       "poll_interval",
       "grid_cameras",
       "grid_panels",
-      "grid_buttons"
+      "grid_buttons",
+      "emberplus_notify_token"
     ]
   },
   "config_schema": [
