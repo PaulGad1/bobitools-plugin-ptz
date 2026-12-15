@@ -197,6 +197,8 @@ def test_audio():
     check(cam.state["OSA:D5:0:"] == "80" and cam.state["OSA:D5:1:"] == "94",
           "volume CH1 0 dB → OSA:D5:0:80, CH2 intact")
     check(encode(sp["audio_ch2_level"], -40) == "58", "volume −40 dB → 58h")
+    check(decode(sp["audio_ch1_level"], "0x80") == 0 and decode(sp["audio_ch1_level"], "80") == 0,
+          "volume : `0x80` (camdata, relevé sur caméra) et `80` (requête) → 0 dB")
     try:
         cam.write_param("audio_ch1_level", -41)
         check(False, "volume −41 dB accepté")
@@ -205,6 +207,12 @@ def test_audio():
     check([s.key for s in UE_SPEC if s.group == "Audio" and s.extra.get("bulk") is False]
           == ["audio_in1_select", "audio_in2_select"],
           "sélection d'entrée (48 V) exclue du rappel groupé, et elle seule")
+    sch = {p["key"]: p for p in FakeUE160(st).params_schema()}
+    audio = [s.key for s in UE_SPEC if s.group == "Audio"]
+    check(len(audio) == 11 and all(sch[k]["validated"] is True for k in audio),
+          "les 11 paramètres audio sont validés (confrontés à une AW-UE160 réelle)")
+    check(all(sch[s.key]["validated"] is False for s in UE_SPEC if s.group != "Audio"),
+          "le reste de la table UE160 reste non validé")
 
 
 def test_corrections():

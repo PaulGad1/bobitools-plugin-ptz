@@ -17,7 +17,12 @@
 - **11 paramètres audio** de l'AW-UE160, tirés de la page 43 de la spécification (menu AUDIO), détaillés dans la section [Audio](#audio) : audio ON/OFF ; pour chacune des deux entrées, la sélection LINE / MIC / MIC+48V, le gain micro et le niveau ligne ; en sortie, l'affectation des canaux, le volume de CH1 et de CH2, et le headroom.
 - Les réglages d'entrée et de volume sont des commandes **à deux données** : la première désigne l'entrée (`0` INPUT1, `1` INPUT2) ou le canal (`0` CH1, `1` CH2). Elle fait partie de la commande : écriture `OSL:1C:1:2` (entrée 2 en MIC+48V), lecture `QSL:1C:1`. Chaque entrée et chaque canal est donc un paramètre distinct.
 - La **sélection d'entrée** peut envoyer l'alimentation fantôme 48 V : elle est **exclue du rappel groupé** (pas d'application de la même valeur à plusieurs caméras d'un coup). Elle reste réglable caméra par caméra et par Ember+.
-- Comme le reste de la table, ces paramètres sont marqués **⚠ non validé** et n'apparaissent que sur l'AW-UE160. Ils arrivent dans l'arbre Ember+ sans autre changement, sous `Parametres › Audio`.
+- **Validés sur une AW-UE160 réelle** (firmware V01.67, 2026-12-15) : contrairement au reste de la table, ils portent `validated=True`, donc ni marqueur ⚠ dans l'interface ni « [non validé] » dans Ember+. Ils n'apparaissent que sur l'AW-UE160 et arrivent dans l'arbre Ember+ sans autre changement, sous `Parametres › Audio`.
+- **Ce qui a été vérifié sur la caméra** :
+  - `camdata.html` liste les 11 réglages avec leur première donnée (`OSL:1C:0:0`, `OSA:D5:1:0x80`…) : la lecture groupée les couvre. Les volumes y sont écrits `0x80`, contre `80` en requête unitaire ; le pilote lit les deux.
+  - En requête unitaire, chaque commande répond avec sa première donnée (`QSL:1C:0` → `OSL:1C:0:0`).
+  - Écriture puis relecture de chaque paramètre par le pilote ; changer l'entrée 2 ne touche pas l'entrée 1, changer CH1 ne touche pas CH2 ; MIC+48V testé sur chaque entrée. État d'origine restauré et relu.
+- **À savoir** : un réglage indisponible dans l'état courant (gain micro d'une entrée en LINE, niveau ligne d'une entrée en MIC ou MIC+48V) est refusé par la caméra avec `ER2` et ne change rien. Le plugin affiche alors l'erreur brute « commande refusée (OSL:1D:0:1) : ER2:OSL ».
 
 ## Ce que change le lot 2 : tous les paramètres dans Ember+
 
@@ -232,7 +237,7 @@ Les actions ponctuelles (lancer un AWB `OWS` ou un ABB `OAS`) sont des candidate
 2. Pour chaque paramètre à confirmer, faire un aller-retour : changer la valeur, vérifier l'effet à l'image ou dans le menu, remettre la valeur d'origine.
 3. Points sensibles : **détail maître** (`OSA:30`, détail ON), **black gamma** (`OSA:07`, GAMMA et BLACK GAMMA ON), **gains de balance** dans chacun des modes AWB A, AWB B et VAR, **mode de balance** (l'ancienne version avait constaté qu'un changement de mode à distance via `OAW` « ne tenait pas » : vérifier que `OSL:2B` tient).
 4. Un paramètre confirmé passe à `validated=True` dans le code ; le marqueur ⚠ disparaît (et « [non validé] » de sa description Ember+).
-5. **Audio** (v0.32.1) : vérifier que l'entrée 1 et l'entrée 2 se lisent et s'écrivent **séparément** (changer l'une ne doit pas toucher l'autre), idem pour les volumes CH1 et CH2, et que 0 dB lu dans le menu correspond à 0 dans l'interface. Tester MIC+48V **sans micro dynamique ni source ligne branchée** sur l'entrée.
+5. **Audio** (v0.32.1) : fait sur AW-UE160 (firmware V01.67), cf. « Ce que change le lot 3 ». Reste à vérifier côté Ember+ (point 6).
 6. **Côté Ember+** : depuis le contrôleur, ouvrir `Caméras › <UE160> › Parametres`, vérifier que les valeurs suivent un changement fait depuis l'interface Bobi.Tools (au plus un ou deux tours du pousseur), puis écrire un paramètre sans risque (tally, mire) et vérifier l'effet. Vérifier aussi que « Format vidéo » affiche le format réel, et, avec le journal du service en mode debug, qu'aucune trame ne part tant que rien ne change.
 
 ## Fichiers de la version

@@ -20,6 +20,8 @@ typées et en `DriverError` explicites.
 Tout ce qui porte `validated=True` a été CONFRONTÉ À UNE AW-HE130 RÉELLE (firmware
 V02.3800) le 2026-07-29 : marche/veille, autofocus, vitesse de rappel des mémoires, gain,
 filtre ND, obturateur, position zoom, et le couple format/fréquence vidéo.
+Les 11 paramètres audio de l'AW-UE160 l'ont été sur une AW-UE160 réelle (firmware V01.67)
+le 2026-12-15 (cf. `panasonic_ue_spec`, groupe Audio).
 
 Deux méthodes ont servi, aucune ne repose sur la documentation publique :
 
