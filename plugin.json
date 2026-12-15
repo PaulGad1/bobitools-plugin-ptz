@@ -2,7 +2,7 @@
   "license": "GPL-3.0-or-later",
   "type": "ptz",
   "label": "Caméras",
-  "version": "0.32.0",
+  "version": "0.32.1",
   "runtime": "docker",
   "ember": true,
   "store_api": true,
@@ -23,7 +23,7 @@
     "page_css": "page.css"
   },
   "docker": {
-    "image": "bobitool-ptz:0.32.0",
+    "image": "bobitool-ptz:0.32.1",
     "build": true,
     "port": 8080,
     "volume": "/data",

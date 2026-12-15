@@ -1,6 +1,6 @@
 # Plugin Caméras (PTZ) — paramètres pilotés de la Panasonic AW-UE160, et leur exposition Ember+
 
-> **Numérotation à fixer par le mainteneur.** Ce document décrit deux lots, proposés au-dessus de la v0.31.4 publique : **lot 1** = paramètres AW-UE160, lecture camdata et trois corrections ; **lot 2** = exposition Ember+ de tous les paramètres. Aucun numéro de version n'est posé dans `plugin.json` ni `meta.json`.
+> **v0.32.1** ajoute le **lot 3 = paramètres audio** au-dessus de la v0.32.0 publique, qui portait le **lot 1** (paramètres AW-UE160, lecture camdata et trois corrections) et le **lot 2** (exposition Ember+ de tous les paramètres).
 
 *Document généré depuis `drivers/panasonic_ue_spec.py` et `drivers/panasonic_aw.py`. Source des commandes : « AW-UE160 HD/4K Integrated Camera — Interface Specifications », Panasonic, 1er mars 2025 (chapitres 6, 8 et 9).*
 
@@ -12,9 +12,16 @@
 - **Statut « non validé » (⚠)** : tous les nouveaux paramètres et les trois corrections viennent de la documentation Panasonic, pas d'un essai sur une caméra. L'interface les marque ⚠ jusqu'à confirmation en direct, comme le prévoit la règle du plugin (`validated`).
 - Ces paramètres ne sont exposés **qu'à l'AW-UE160** : la spécification ne couvre qu'elle. Les autres UE (UE150, UE100…) et les AW-HE ne voient aucun changement, sauf les trois corrections ci-dessous qui s'appliquent à toute la famille UE comme avant. Tant que la caméra n'est pas identifiée (modèle inconnu), les nouveaux paramètres n'apparaissent pas.
 
+## Ce que change le lot 3 (v0.32.1) : paramètres audio
+
+- **11 paramètres audio** de l'AW-UE160, tirés de la page 43 de la spécification (menu AUDIO), détaillés dans la section [Audio](#audio) : audio ON/OFF ; pour chacune des deux entrées, la sélection LINE / MIC / MIC+48V, le gain micro et le niveau ligne ; en sortie, l'affectation des canaux, le volume de CH1 et de CH2, et le headroom.
+- Les réglages d'entrée et de volume sont des commandes **à deux données** : la première désigne l'entrée (`0` INPUT1, `1` INPUT2) ou le canal (`0` CH1, `1` CH2). Elle fait partie de la commande : écriture `OSL:1C:1:2` (entrée 2 en MIC+48V), lecture `QSL:1C:1`. Chaque entrée et chaque canal est donc un paramètre distinct.
+- La **sélection d'entrée** peut envoyer l'alimentation fantôme 48 V : elle est **exclue du rappel groupé** (pas d'application de la même valeur à plusieurs caméras d'un coup). Elle reste réglable caméra par caméra et par Ember+.
+- Comme le reste de la table, ces paramètres sont marqués **⚠ non validé** et n'apparaissent que sur l'AW-UE160. Ils arrivent dans l'arbre Ember+ sans autre changement, sous `Parametres › Audio`.
+
 ## Ce que change le lot 2 : tous les paramètres dans Ember+
 
-Jusqu'ici, l'arbre Ember+ du plugin ne portait, par caméra, que Numéro, Joignable, Modèle, Marche, Format vidéo et le rappel de mémoire. Avec le lot 2, **tous les paramètres que le pilote déclare pour une caméra** y sont exposés, pour **toutes les caméras du parc**, quel que soit le modèle. Sur une AW-UE160, cela comprend les 48 paramètres décrits plus bas et tous ceux d'avant.
+Jusqu'ici, l'arbre Ember+ du plugin ne portait, par caméra, que Numéro, Joignable, Modèle, Marche, Format vidéo et le rappel de mémoire. Avec le lot 2, **tous les paramètres que le pilote déclare pour une caméra** y sont exposés, pour **toutes les caméras du parc**, quel que soit le modèle. Sur une AW-UE160, cela comprend les 59 paramètres décrits plus bas (48 du lot 1, 11 audio du lot 3) et tous ceux d'avant.
 
 **Emplacement dans l'arbre** :
 
@@ -113,6 +120,24 @@ Colonne *Écriture* : commande envoyée, suivie de la donnée. Colonne *Lecture*
 | Type de mire | `bar_type` | `OSD:BA` | `QSD:BA` | `0` TYPE2 : FULL · `1` TYPE1 : SMPTE · `2` TYPE3 : ARIB (MULTI) | 0 FULL, 1 SMPTE, 2 ARIB (BAR > COLOR BAR TYPE). |
 | Tonalité sur la mire | `bar_tone` | `OSJ:27` | `QSJ:27` | OFF / ON | tonalité audio avec la mire (BAR > TONE). |
 
+### Audio
+
+| Paramètre | Clé | Écriture | Lecture | Valeurs | Remarques (spec) |
+|---|---|---|---|---|---|
+| Audio | `audio` | `OSA:D0` | `QSA:D0` | OFF / ON | 0 OFF, 1 ON (AUDIO > AUDIO). |
+| Entrée 1 : sélection | `audio_in1_select` | `OSL:1C:0` | `QSL:1C:0` | `0` LINE · `1` MIC · `2` MIC+48V | INPUT1 SETTING > INPUT SELECT. MIC+48V = alimentation fantôme. Exclu du rappel groupé. |
+| Entrée 1 : gain micro | `audio_in1_mic_gain` | `OSL:1D:0` | `QSL:1D:0` | `0` 60dB · `1` 40dB | INPUT1 SETTING > MIC GAIN. Sans effet en LINE. |
+| Entrée 1 : niveau ligne | `audio_in1_line_level` | `OSA:D4:0` | `QSA:D4:0` | `0` +4dB · `1` 0dB | INPUT1 SETTING > LINE LEVEL. Sans effet en MIC / MIC+48V. |
+| Entrée 2 : sélection | `audio_in2_select` | `OSL:1C:1` | `QSL:1C:1` | `0` LINE · `1` MIC · `2` MIC+48V | INPUT2 SETTING > INPUT SELECT. MIC+48V = alimentation fantôme. Exclu du rappel groupé. |
+| Entrée 2 : gain micro | `audio_in2_mic_gain` | `OSL:1D:1` | `QSL:1D:1` | `0` 60dB · `1` 40dB | INPUT2 SETTING > MIC GAIN. Sans effet en LINE. |
+| Entrée 2 : niveau ligne | `audio_in2_line_level` | `OSA:D4:1` | `QSA:D4:1` | `0` +4dB · `1` 0dB | INPUT2 SETTING > LINE LEVEL. Sans effet en MIC / MIC+48V. |
+| Sortie : affectation des canaux | `audio_ch_select` | `OSL:1E` | `QSL:1E` | `0` INPUT1/INPUT2 · `1` INPUT1 · `2` INPUT2 | OUTPUT SETTING > CH SELECT. |
+| Sortie : volume CH1 | `audio_ch1_level` | `OSA:D5:0` | `QSA:D5:0` | −40 … +20 dB, pas de 1 dB | 58h = −40 dB, 80h = 0 dB, 94h = +20 dB (OUTPUT SETTING > CH1 VOLUME LEVEL). |
+| Sortie : volume CH2 | `audio_ch2_level` | `OSA:D5:1` | `QSA:D5:1` | −40 … +20 dB, pas de 1 dB | même codage (OUTPUT SETTING > CH2 VOLUME LEVEL). |
+| Sortie : headroom | `audio_head_room` | `OSA:D6` | `QSA:D6` | `0` FS-12dB · `1` FS-18dB · `2` FS-20dB | OUTPUT SETTING > HEAD ROOM. |
+
+Non couvert : **ST2110 AUDIO FORMAT** (CH1/CH2), que la spécification liste au menu sans commande associée.
+
 ### Exposition
 
 | Paramètre | Clé | Écriture | Lecture | Valeurs | Remarques (spec) |
@@ -197,7 +222,7 @@ Marche/veille `#O` · autofocus `#D1` · vitesse de rappel des mémoires `#UPVS`
 
 ## Ce qui reste hors du plugin
 
-Volontairement non exposé dans cette version, faute de besoin d'exploitation clair ou parce que l'écriture est risquée : sorties HDR/V-LOG par sortie, V-LOG / HDR / gamut (changent toute la chaîne colorimétrique), audio, genlock et référence, BAR ID, matrice linéaire (12 coefficients) et correction couleur 12 axes, skin tone detail, détail du down-converter, recadrage UHD, accélérations et options de la tourelle, réglages des mémoires, scene files, OSD et menus. Les commandes `OSM:7B/7C/7D`, `OSM:85` et `CGI_TIME` vues dans camdata ne sont pas documentées par Panasonic : à ne pas piloter.
+Volontairement non exposé dans cette version, faute de besoin d'exploitation clair ou parce que l'écriture est risquée : sorties HDR/V-LOG par sortie, V-LOG / HDR / gamut (changent toute la chaîne colorimétrique), format audio ST 2110 (sans commande dans la spec), genlock et référence, BAR ID, matrice linéaire (12 coefficients) et correction couleur 12 axes, skin tone detail, détail du down-converter, recadrage UHD, accélérations et options de la tourelle, réglages des mémoires, scene files, OSD et menus. Les commandes `OSM:7B/7C/7D`, `OSM:85` et `CGI_TIME` vues dans camdata ne sont pas documentées par Panasonic : à ne pas piloter.
 
 Les actions ponctuelles (lancer un AWB `OWS` ou un ABB `OAS`) sont des candidates naturelles pour une version suivante.
 
@@ -207,17 +232,19 @@ Les actions ponctuelles (lancer un AWB `OWS` ou un ABB `OAS`) sont des candidate
 2. Pour chaque paramètre à confirmer, faire un aller-retour : changer la valeur, vérifier l'effet à l'image ou dans le menu, remettre la valeur d'origine.
 3. Points sensibles : **détail maître** (`OSA:30`, détail ON), **black gamma** (`OSA:07`, GAMMA et BLACK GAMMA ON), **gains de balance** dans chacun des modes AWB A, AWB B et VAR, **mode de balance** (l'ancienne version avait constaté qu'un changement de mode à distance via `OAW` « ne tenait pas » : vérifier que `OSL:2B` tient).
 4. Un paramètre confirmé passe à `validated=True` dans le code ; le marqueur ⚠ disparaît (et « [non validé] » de sa description Ember+).
-5. **Côté Ember+** : depuis le contrôleur, ouvrir `Caméras › <UE160> › Parametres`, vérifier que les valeurs suivent un changement fait depuis l'interface Bobi.Tools (au plus un ou deux tours du pousseur), puis écrire un paramètre sans risque (tally, mire) et vérifier l'effet. Vérifier aussi que « Format vidéo » affiche le format réel, et, avec le journal du service en mode debug, qu'aucune trame ne part tant que rien ne change.
+5. **Audio** (v0.32.1) : vérifier que l'entrée 1 et l'entrée 2 se lisent et s'écrivent **séparément** (changer l'une ne doit pas toucher l'autre), idem pour les volumes CH1 et CH2, et que 0 dB lu dans le menu correspond à 0 dans l'interface. Tester MIC+48V **sans micro dynamique ni source ligne branchée** sur l'entrée.
+6. **Côté Ember+** : depuis le contrôleur, ouvrir `Caméras › <UE160> › Parametres`, vérifier que les valeurs suivent un changement fait depuis l'interface Bobi.Tools (au plus un ou deux tours du pousseur), puis écrire un paramètre sans risque (tally, mire) et vérifier l'effet. Vérifier aussi que « Format vidéo » affiche le format réel, et, avec le journal du service en mode debug, qu'aucune trame ne part tant que rien ne change.
 
 ## Fichiers de la version
 
 | Fichier | Rôle |
 |---|---|
-| `drivers/panasonic_ue_spec.py` | **nouveau** — table déclarative des paramètres (commande, plage, codec) et codecs |
+| `drivers/panasonic_ue_spec.py` | **nouveau** — table déclarative des paramètres (commande, plage, codec) et codecs ; v0.32.1 : groupe Audio |
 | `drivers/panasonic_aw.py` | branchement de la table, lecture groupée camdata, trois corrections |
-| `tests/test_panasonic_ue160_spec.py` | **nouveau** — test hors ligne avec caméra simulée (aller-retour de chaque paramètre, bornes, lecture groupée, corrections) |
+| `tests/test_panasonic_ue160_spec.py` | **nouveau** — test hors ligne avec caméra simulée (aller-retour de chaque paramètre, bornes, lecture groupée, corrections) ; v0.32.1 : commandes audio à deux données, entrées et canaux distincts |
 | `docs/AW-UE160_PARAMETRES.md` | ce document |
 | `server.py` | lot 2 — arbre Ember+ complet (nœud Parametres), numéros stables, écriture par `write_param`, rafraîchissement règle IPG, publication sur changement seulement |
-| `plugin.json` | lot 2 — injection du jeton `emberplus_notify_token` dans le conteneur |
+| `plugin.json` | lot 2 — injection du jeton `emberplus_notify_token` dans le conteneur ; v0.32.1 : version |
+| `meta.json` | v0.32.1 — note de version |
 | `help.md` | lot 2 — section « Contribution Ember+ » mise à jour |
 | `tests/test_ember_params.py` | **nouveau** (lot 2) — test hors ligne de l'arbre : feuilles, rangs d'énumération, numéros stables, règle de rafraîchissement, publication sur changement seulement (structure figée, signalement, redémarrage), écritures, UE160 simulée |

@@ -62,15 +62,17 @@ class FakeUE160(panasonic_aw.PanasonicAW):
         if cmd in _Q_ALIAS:
             pfx = _Q_ALIAS[cmd]
             return pfx + self.state[pfx] if pfx in self.state else "ER1"
-        if cmd.startswith("Q") and len(cmd) == 6 and cmd[3] == ":":
-            pfx = "O" + cmd[1:] + ":"
+        if cmd.startswith("Q") and len(cmd) in (6, 8) and cmd[3] == ":":
+            pfx = "O" + cmd[1:] + ":"                # QSL:1C:0 → OSL:1C:0: (deux données)
             return pfx + self.state[pfx] if pfx in self.state else "ER1"
         for w, pfx in _W_ALIAS.items():
             if cmd.startswith(w):
                 self.state[pfx] = cmd[len(w):]
                 return cmd
         if cmd.startswith("O") and cmd[3] == ":":
-            if len(cmd) > 7 and cmd[6] == ":":          # OSx:YY:data
+            if len(cmd) > 9 and cmd[6] == ":" and cmd[:9] in self.state:   # OSx:YY:n:data
+                self.state[cmd[:9]] = cmd[9:]
+            elif len(cmd) > 7 and cmd[6] == ":":        # OSx:YY:data
                 self.state[cmd[:7]] = cmd[7:]
             else:                                         # OFT:x, ORS:x, OIS:x
                 self.state[cmd[:4]] = cmd[4:]
@@ -171,6 +173,40 @@ def test_camdata_batch_and_fallback():
     check(vals2 == vals, "repli unitaire sans camdata : mêmes valeurs")
 
 
+def test_audio():
+    """Audio (spec p. 43) : la première donnée désigne l'entrée ou le canal. Les deux
+    entrées et les deux canaux sont mis à des valeurs DIFFÉRENTES, pour qu'une écriture ou
+    une lecture qui confondrait INPUT1 et INPUT2 (ou CH1 et CH2) se voie."""
+    st = base_state()
+    st.update({"OSL:1C:0:": "0", "OSL:1C:1:": "2", "OSA:D5:0:": "58", "OSA:D5:1:": "94"})
+    sp = {s.key: s for s in UE_SPEC}
+    for cd in (True, False):
+        cam = FakeUE160(st, camdata=cd)
+        v = cam.read_params(["audio_in1_select", "audio_in2_select",
+                             "audio_ch1_level", "audio_ch2_level"])
+        how = "camdata" if cd else "repli unitaire"
+        check(v["audio_in1_select"] == "0" and v["audio_in2_select"] == "2",
+              "%s : entrée 1 LINE, entrée 2 MIC+48V (vu %r)" % (how, v))
+        check(v["audio_ch1_level"] == -40 and v["audio_ch2_level"] == 20,
+              "%s : CH1 −40 dB, CH2 +20 dB" % how)
+    cam = FakeUE160(st)
+    cam.write_param("audio_in2_select", "MIC")
+    check(cam.state["OSL:1C:1:"] == "1" and cam.state["OSL:1C:0:"] == "0",
+          "écriture entrée 2 → OSL:1C:1:1, entrée 1 intacte")
+    cam.write_param("audio_ch1_level", 0)
+    check(cam.state["OSA:D5:0:"] == "80" and cam.state["OSA:D5:1:"] == "94",
+          "volume CH1 0 dB → OSA:D5:0:80, CH2 intact")
+    check(encode(sp["audio_ch2_level"], -40) == "58", "volume −40 dB → 58h")
+    try:
+        cam.write_param("audio_ch1_level", -41)
+        check(False, "volume −41 dB accepté")
+    except DriverError:
+        check(True, "volume −41 dB refusé")
+    check([s.key for s in UE_SPEC if s.group == "Audio" and s.extra.get("bulk") is False]
+          == ["audio_in1_select", "audio_in2_select"],
+          "sélection d'entrée (48 V) exclue du rappel groupé, et elle seule")
+
+
 def test_corrections():
     cam = FakeUE160(base_state())
     v = cam.read_params(["detail_level", "gamma_black", "color_gain_r", "color_gain_g",
@@ -233,7 +269,7 @@ def test_schema():
 
 if __name__ == "__main__":
     for t in (test_codecs, test_spec_roundtrip, test_camdata_batch_and_fallback,
-              test_corrections, test_schema):
+              test_audio, test_corrections, test_schema):
         print("—", t.__name__)
         try:
             t()

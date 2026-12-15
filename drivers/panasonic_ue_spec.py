@@ -69,6 +69,44 @@ UE_SPEC = [
     Spec("bar_tone", "Tonalité sur la mire", "Mire", "bool", "cam", "OSJ:27:", "QSJ:27",
          ("OSJ:27:",), ("dec", 1), {}, "OSJ:27 — tonalité audio avec la mire (BAR > TONE)."),
 
+    # --- Audio (spec p. 43, menu AUDIO) --------------------------------------------------------
+    # Entrées et volumes sont des commandes À DEUX DONNÉES : la première désigne l'entrée
+    # (0 INPUT1, 1 INPUT2) ou le canal (0 CH1, 1 CH2), la seconde la valeur. Elle fait donc
+    # partie du préfixe : écriture `OSL:1C:0:2`, lecture `QSL:1C:0` → `OSL:1C:0:2`.
+    Spec("audio", "Audio", "Audio", "bool", "cam", "OSA:D0:", "QSA:D0", ("OSA:D0:",),
+         ("dec", 1), {}, "OSA:D0 — 0 OFF, 1 ON (AUDIO > AUDIO)."),
+    *[s for n in (1, 2) for s in (
+        Spec("audio_in%d_select" % n, "Entrée %d : sélection" % n, "Audio", "enum", "cam",
+             "OSL:1C:%d:" % (n - 1), "QSL:1C:%d" % (n - 1), ("OSL:1C:%d:" % (n - 1),),
+             ("dec", 1), {"options": _enum("LINE", "MIC", "MIC+48V"), "bulk": False},
+             "OSL:1C:%d — 0 LINE, 1 MIC, 2 MIC+48V (AUDIO > INPUT%d SETTING > INPUT SELECT). "
+             "MIC+48V envoie l'alimentation fantôme sur l'entrée : exclu du rappel groupé."
+             % (n - 1, n)),
+        Spec("audio_in%d_mic_gain" % n, "Entrée %d : gain micro" % n, "Audio", "enum", "cam",
+             "OSL:1D:%d:" % (n - 1), "QSL:1D:%d" % (n - 1), ("OSL:1D:%d:" % (n - 1),),
+             ("dec", 1), {"options": _enum("60dB", "40dB")},
+             "OSL:1D:%d — 0 60dB, 1 40dB (AUDIO > INPUT%d SETTING > MIC GAIN). Sans effet "
+             "quand l'entrée est en LINE." % (n - 1, n)),
+        Spec("audio_in%d_line_level" % n, "Entrée %d : niveau ligne" % n, "Audio", "enum", "cam",
+             "OSA:D4:%d:" % (n - 1), "QSA:D4:%d" % (n - 1), ("OSA:D4:%d:" % (n - 1),),
+             ("dec", 1), {"options": _enum("+4dB", "0dB")},
+             "OSA:D4:%d — 0 +4dB, 1 0dB (AUDIO > INPUT%d SETTING > LINE LEVEL). Sans effet "
+             "quand l'entrée est en MIC ou MIC+48V." % (n - 1, n)),
+    )],
+    Spec("audio_ch_select", "Sortie : affectation des canaux", "Audio", "enum", "cam", "OSL:1E:",
+         "QSL:1E", ("OSL:1E:",), ("dec", 1),
+         {"options": _enum("INPUT1/INPUT2", "INPUT1", "INPUT2")},
+         "OSL:1E — 0 INPUT1/INPUT2, 1 INPUT1, 2 INPUT2 (AUDIO > OUTPUT SETTING > CH SELECT)."),
+    *[Spec("audio_ch%d_level" % n, "Sortie : volume CH%d" % n, "Audio", "int", "cam",
+           "OSA:D5:%d:" % (n - 1), "QSA:D5:%d" % (n - 1), ("OSA:D5:%d:" % (n - 1),),
+           ("hex", 2, 0x80), {"min": -40, "max": 20, "step": 1, "big": 5, "unit": "dB"},
+           "OSA:D5:%d — 58h (−40 dB) … 80h (0 dB) … 94h (+20 dB), pas de 1 dB "
+           "(AUDIO > OUTPUT SETTING > CH%d VOLUME LEVEL)." % (n - 1, n))
+      for n in (1, 2)],
+    Spec("audio_head_room", "Sortie : headroom", "Audio", "enum", "cam", "OSA:D6:", "QSA:D6",
+         ("OSA:D6:",), ("dec", 1), {"options": _enum("FS-12dB", "FS-18dB", "FS-20dB")},
+         "OSA:D6 — 0 FS-12dB, 1 FS-18dB, 2 FS-20dB (AUDIO > OUTPUT SETTING > HEAD ROOM)."),
+
     # --- Exposition ----------------------------------------------------------------------------
     Spec("iris", "Iris (ouverture)", "Exposition", "int", "ptz", "#AXI", "#AXI", ("axi",),
          ("pct", 0x555, 0xFFF), {"min": 0, "max": 100, "step": 1, "big": 5, "unit": "%",

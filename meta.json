@@ -1,6 +1,11 @@
 {
   "changelog": [
     {
+      "version": "0.32.1",
+      "date": "2026-12-15",
+      "notes": "Panasonic AW-UE160 : 11 paramètres audio tirés de la spécification Panasonic (p. 43, menu AUDIO) : audio ON/OFF (OSA:D0), et pour chacune des deux entrées la sélection LINE/MIC/MIC+48V (OSL:1C), le gain micro 60/40 dB (OSL:1D) et le niveau ligne +4/0 dB (OSA:D4) ; en sortie l'affectation des canaux (OSL:1E), le volume CH1 et CH2 de −40 à +20 dB (OSA:D5) et le headroom (OSA:D6). La sélection d'entrée, qui peut envoyer le 48 V fantôme, est exclue du rappel groupé. Exposés dans Ember+ sous Parametres › Audio comme les autres. Marqués ⚠ non validé tant qu'un essai sur caméra réelle ne l'a pas confirmé."
+    },
+    {
       "version": "0.32.0",
       "date": "2026-12-14",
       "notes": "Contribution de PaulGad1 (PR #1). Panasonic AW-UE160 : 48 paramètres tirés de la spécification Panasonic (tally, mire, nom caméra, iris %, AGC, obturateur, balance, gamma/black gamma, knee, white clip, DRS, DNR, flare, matrice, ND, stabilisateur), lus en une requête par /live/camdata.html ; détail maître OSA:30, black gamma OSA:07 et gains de balance routés selon le mode (AWB A/B, presets/VAR), recalés sur la spec. Tout est marqué ⚠ non validé tant qu'un essai sur caméra réelle ne l'a pas confirmé. Ember+ : nœud « Parametres » sous chaque caméra avec tous les paramètres du pilote, numéros stables ; « Format vidéo » envoie enfin le rang et non le libellé ; relecture à la demande du service au lieu d'un relevé autonome, et signalement des changements (jeton emberplus_notify_token, redéployer l'outil après l'avoir renseigné)."
